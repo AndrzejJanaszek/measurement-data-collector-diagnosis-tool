@@ -1,0 +1,18 @@
+[Unit]
+Description=Serial Logger Service
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+User=admin
+WorkingDirectory=/home/admin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/admin/serial_logger.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
