@@ -15,7 +15,7 @@ import time
 SAVE_DELAY = 1.0  # sekundy między kolejnymi odczytami zapisami
 DB_CONFIG = {
     "host": "localhost",
-    "user": "data_saver",   # jeśli używasz innego użytkownika, zmień
+    "user": "data_saver",
     "password": "zaq1@WSX",
     "database": "measurements_db",
     "autocommit": False
@@ -96,22 +96,17 @@ def connect_db():
         print(f"[ERROR] Błąd połączenia z MySQL: {e}")
         return None
 
-def add_measurement(conn, value: float, path: str):
-    """
-    Dodaje pomiar do tabeli measurements.
-    
-    Args:
-        conn: Obiekt połączenia MySQL (mysql.connector.connect)
-        value: Wartość pomiaru (float)
-        path: Ścieżka urządzenia (/dev/ttyUSB*)
-    """
+def add_measurement(conn, value: float, path: str, device_name: str, port: str):
     try:
         cursor = conn.cursor()
-        sql = "INSERT INTO measurements (value, path, timestamp) VALUES (%s, %s, %s)"
+        sql = """
+            INSERT INTO measurements (value, path, device_name, port, timestamp)
+            VALUES (%s, %s, %s, %s, %s)
+        """
         now = datetime.now()
-        cursor.execute(sql, (value, path, now))
+        cursor.execute(sql, (value, path, device_name, port, now))
         conn.commit()
-        print(f"[INFO] Dodano pomiar: {value} ({path}) o czasie {now}")
+        print(f"[INFO] Dodano pomiar: {value} ({device_name} | {path} | {port}) o czasie {now}")
     except Error as e:
         conn.rollback()
         print(f"[ERROR] Nie udało się dodać pomiaru: {e}")
@@ -144,14 +139,13 @@ def read_between(serial_conn, start_byte: bytes, end_byte: bytes) -> str:
     return buffer.decode("utf-8", errors="ignore")
 
 def read_chunk(serial_conn, transmition_format: TransmitionFormat) -> str:
-        print("transmition_format: ", transmition_format)
+        # print("transmition_format: ", transmition_format)
         if transmition_format == TransmitionFormat.ASCII:
-            print("GIT")
             return read_between(serial_conn, b'\x02', b'\x03')
         elif transmition_format == TransmitionFormat.LINE:
             return read_line(serial_conn)
         elif transmition_format == TransmitionFormat.CRLF:
-            return read_between(serial_conn, b'\r\n', b'\r\n')
+            return serial_conn.read_until(b'\r\n')
         else:
             raise ValueError(f"Unknown transmission format: {transmition_format}")
 
@@ -166,17 +160,26 @@ def parse_measurement_data(data: str) -> float:
         print(f"Błąd parsowania danych: {e}")
         return 0.0
 
-def read_save_loop(db_conn, serial_conn, transmition_format: TransmitionFormat, stop_event: threading.Event):
+def read_save_loop(db_conn, serial_conn, transmition_format: TransmitionFormat, stop_event: threading.Event, device_data):
+    last_save_time = time.time()
+
     while not stop_event.is_set():
         try:
+            # czytanie non-stop
             data = read_chunk(serial_conn=serial_conn, transmition_format=transmition_format)
-            value = parse_measurement_data(data)
-            add_measurement(db_conn, value, serial_conn.port)
+            if data:
+                print(f"[{serial_conn.port}] data: {data}")
+                value = parse_measurement_data(data)
+
+            # zapisywanie co SAVE_DELAY
+            current_time = time.time()
+            if (current_time - last_save_time) >= SAVE_DELAY:
+                add_measurement(db_conn, value, device_data["path"], device_data["name"], device_data["port"])
+                print(f"[{serial_conn.port}] Zapisano wartość: {value}")
+                last_save_time = current_time
 
         except Exception as e:
             print(f"[{serial_conn.port}] Błąd w wątku: {e}")
-
-        time.sleep(SAVE_DELAY)  # chwila przerwy po błędzie
 
 def  main():
     # return list of {port, name, path} objects
@@ -189,24 +192,23 @@ def  main():
     # db connection
     db_conn = connect_db()
 
-    # serial connections
-    # <name, serial_conn> (name -> nazwa miernika)
-    serial_ports = {d["name"]: serial.Serial(d["path"], SERIAL_BAUDRATE, timeout=SERIAL_TIMEOUT) for d in serial_devices}
 
     # reading loop thread for each serial port
+    serial_ports = []
     stop_event = threading.Event()
     threads = []
 
-    # Tworzenie wątku dla każdego miernika
-    for name, serial_conn in serial_ports.items():
+    for device in serial_devices:
+        serial_connection = serial.Serial(device["path"], SERIAL_BAUDRATE, timeout=SERIAL_TIMEOUT)
+        serial_ports.append(serial_connection)
         t = threading.Thread(
             target=read_save_loop,
-            args=(db_conn, serial_conn, TransmitionFormat.ASCII, stop_event)
+            args=(db_conn, serial_connection, TransmitionFormat.CRLF, stop_event, device),
+            daemon=True
         )
         t.start()
         threads.append(t)
-        print(f"[THREAD] Uruchomiono wątek dla {name} ({serial_conn.port})")
-
+        print(f"[THREAD] Uruchomiono wątek dla {device['name']} ({serial_connection.port})")
 
     try:
         # główna pętla – trzyma proces przy życiu
@@ -217,7 +219,7 @@ def  main():
         stop_event.set()
         for t in threads:
             t.join()
-        for conn in serial_ports.values():
+        for conn in serial_ports:
             conn.close()
         db_conn.close()
         print("[MAIN] Zakończono.")
